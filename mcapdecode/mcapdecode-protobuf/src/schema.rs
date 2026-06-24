@@ -1,9 +1,16 @@
 //! Convert a protobuf `FileDescriptorSet` into [`FieldDef`] schema.
 
+use std::collections::HashSet;
+
 use mcapdecode_core::{DataTypeDef, DecoderError, ElementDef, FieldDef, FieldDefs};
 use prost_reflect::{DescriptorPool, FieldDescriptor, Kind, MessageDescriptor};
 
 use crate::PresencePolicy;
+
+/// Defensive absolute cap on schema-expansion depth, a backstop in case a
+/// schema is deep but not strictly cyclic. The visited-set path-cycle guard is
+/// the primary mechanism; this only guards against pathological nesting depth.
+const MAX_SCHEMA_DEPTH: usize = 256;
 
 /// Parse `schema_data` (a serialized `google.protobuf.FileDescriptorSet`) and
 /// look up the [`MessageDescriptor`] for `schema_name`.
@@ -25,13 +32,38 @@ pub fn parse_message_descriptor(
 }
 
 /// Derive [`FieldDefs`] from an already-resolved [`MessageDescriptor`].
+///
+/// Public entry point: seeds an empty path-cycle guard and delegates to the
+/// recursive worker. Self-referential descriptors (e.g. protobuf's own
+/// `DescriptorProto`, which contains `repeated DescriptorProto nested_type`)
+/// would otherwise recurse forever and overflow the stack; the guard truncates
+/// any message type already on the current expansion path to
+/// [`DataTypeDef::Bytes`]. Non-recursive schemas are unaffected — a type is
+/// only truncated when it is an ancestor of itself, so sibling fields of the
+/// same (non-recursive) type still expand fully and the output stays
+/// byte-identical to the unguarded behavior.
 pub fn message_fields_to_field_defs(
     schema_name: &str,
     desc: &MessageDescriptor,
     policy: PresencePolicy,
 ) -> Result<FieldDefs, DecoderError> {
+    let mut visiting = HashSet::new();
+    message_fields_to_field_defs_guarded(schema_name, desc, policy, &mut visiting, 0)
+}
+
+/// Recursive worker for [`message_fields_to_field_defs`]. `visiting` holds the
+/// fully-qualified names of the message types currently on the expansion path
+/// (insert-on-entry / remove-on-exit), making it a *path*-cycle guard rather
+/// than a global once-only set.
+fn message_fields_to_field_defs_guarded(
+    schema_name: &str,
+    desc: &MessageDescriptor,
+    policy: PresencePolicy,
+    visiting: &mut HashSet<String>,
+    depth: usize,
+) -> Result<FieldDefs, DecoderError> {
     desc.fields()
-        .map(|f| field_descriptor_to_field_def(schema_name, &f, policy))
+        .map(|f| field_descriptor_to_field_def(schema_name, &f, policy, visiting, depth))
         .collect::<Result<Vec<_>, _>>()
         .map(Into::into)
 }
@@ -40,8 +72,10 @@ fn field_descriptor_to_field_def(
     schema_name: &str,
     fd: &FieldDescriptor,
     policy: PresencePolicy,
+    visiting: &mut HashSet<String>,
+    depth: usize,
 ) -> Result<FieldDef, DecoderError> {
-    let inner_dt = kind_to_data_type_def(schema_name, fd, policy)?;
+    let inner_dt = kind_to_data_type_def(schema_name, fd, policy, visiting, depth)?;
 
     let dt = if fd.is_list() {
         DataTypeDef::List(Box::new(ElementDef::new(inner_dt, false)))
@@ -70,8 +104,8 @@ fn field_descriptor_to_field_def(
                     schema_name: schema_name.to_string(),
                     detail: format!("map entry `{}` missing value field", fd.name()),
                 })?;
-        let key_dt = kind_to_data_type_def(schema_name, &key_field, policy)?;
-        let val_dt = kind_to_data_type_def(schema_name, &value_field, policy)?;
+        let key_dt = kind_to_data_type_def(schema_name, &key_field, policy, visiting, depth)?;
+        let val_dt = kind_to_data_type_def(schema_name, &value_field, policy, visiting, depth)?;
         DataTypeDef::Map {
             key: Box::new(ElementDef::new(key_dt, false)),
             value: Box::new(ElementDef::new(val_dt, false)),
@@ -91,6 +125,8 @@ fn kind_to_data_type_def(
     schema_name: &str,
     fd: &FieldDescriptor,
     policy: PresencePolicy,
+    visiting: &mut HashSet<String>,
+    depth: usize,
 ) -> Result<DataTypeDef, DecoderError> {
     let dt = match fd.kind() {
         Kind::Double => DataTypeDef::F64,
@@ -104,8 +140,26 @@ fn kind_to_data_type_def(
         Kind::Bytes => DataTypeDef::Bytes,
         Kind::Enum(_) => DataTypeDef::String,
         Kind::Message(msg_desc) => {
-            let fields = message_fields_to_field_defs(schema_name, &msg_desc, policy)?;
-            DataTypeDef::Struct(fields)
+            let full_name = msg_desc.full_name().to_string();
+            // Path-cycle guard: if this message type is already an ancestor on
+            // the current expansion path, or we have hit the defensive depth
+            // cap, truncate to an opaque `Bytes` leaf instead of recursing
+            // (a self-referential descriptor would otherwise overflow the
+            // stack). The truncation leaf needs no `mcapdecode-core` change.
+            if depth >= MAX_SCHEMA_DEPTH || visiting.contains(&full_name) {
+                DataTypeDef::Bytes
+            } else {
+                visiting.insert(full_name.clone());
+                let fields = message_fields_to_field_defs_guarded(
+                    schema_name,
+                    &msg_desc,
+                    policy,
+                    visiting,
+                    depth + 1,
+                );
+                visiting.remove(&full_name);
+                DataTypeDef::Struct(fields?)
+            }
         }
     };
     Ok(dt)

@@ -206,3 +206,115 @@ fn legacy_policy_fields_are_not_nullable() {
     assert_eq!(schema.len(), 1);
     assert!(!schema[0].element.nullable);
 }
+
+#[test]
+fn self_referential_message_truncates_instead_of_overflowing() {
+    // `Node { int32 value = 1; repeated Node children = 2; }` is genuinely
+    // self-referential — expanding `children` naively recurses forever. The
+    // cycle guard must terminate, truncating the recursive `Node` to an opaque
+    // `Bytes` leaf, so the whole expansion returns instead of overflowing the
+    // stack.
+    let node = DescriptorProto {
+        name: Some("Node".to_string()),
+        field: vec![
+            scalar_field("value", 1, Type::Int32),
+            message_field("children", 2, ".Node", Label::Repeated),
+        ],
+        ..Default::default()
+    };
+    let fds = build_fds("recursive.proto", vec![node]);
+    let schema = derive_schema("Node", &fds, PresencePolicy::PresenceAware).unwrap();
+
+    assert_eq!(schema.len(), 2);
+    assert_eq!(schema[0].name, "value");
+    assert_eq!(schema[0].element.data_type, DataTypeDef::I32);
+
+    // `children` is `repeated Node`. The root `Node` is never placed on the
+    // path (the public entry seeds an empty set), so the first `Node` element
+    // expands fully into a struct; only *its* nested `children` revisits a
+    // `Node` that is now on the path, truncating to `Bytes`. The key property:
+    // the expansion terminates instead of overflowing the stack.
+    assert_eq!(schema[1].name, "children");
+    let inner_node = DataTypeDef::Struct(
+        vec![
+            FieldDef::new("value", DataTypeDef::I32, false),
+            FieldDef::new(
+                "children",
+                DataTypeDef::List(Box::new(ElementDef::new(DataTypeDef::Bytes, false))),
+                false,
+            ),
+        ]
+        .into(),
+    );
+    assert_eq!(
+        schema[1].element.data_type,
+        DataTypeDef::List(Box::new(ElementDef::new(inner_node, false)))
+    );
+}
+
+#[test]
+fn mutually_recursive_messages_truncate() {
+    // A -> B -> A is a cycle through two types; the guard must break it.
+    let a = DescriptorProto {
+        name: Some("A".to_string()),
+        field: vec![message_field("b", 1, ".B", Label::Optional)],
+        ..Default::default()
+    };
+    let b = DescriptorProto {
+        name: Some("B".to_string()),
+        field: vec![message_field("a", 1, ".A", Label::Optional)],
+        ..Default::default()
+    };
+    let fds = build_fds("mutual.proto", vec![a, b]);
+    let schema = derive_schema("A", &fds, PresencePolicy::PresenceAware).unwrap();
+
+    // Root `A` is not on the path, so `A.b` expands to `B`, whose `a` field
+    // revisits `A` — now on the path — and truncates to `Bytes`. The cycle is
+    // broken: `A.b = struct{ a: struct{ b: bytes } }`.
+    assert_eq!(schema.len(), 1);
+    assert_eq!(schema[0].name, "b");
+    let inner_b = DataTypeDef::Struct(vec![FieldDef::new("b", DataTypeDef::Bytes, true)].into());
+    assert_eq!(
+        schema[0].element.data_type,
+        DataTypeDef::Struct(vec![FieldDef::new("a", inner_b, true)].into())
+    );
+}
+
+#[test]
+fn repeated_non_recursive_message_still_expands_fully() {
+    // Two sibling fields of the *same* non-recursive message type must each
+    // expand fully — the guard is a path-cycle guard (remove-on-exit), not a
+    // global once-only set, so sibling expansion stays byte-identical to the
+    // unguarded behavior.
+    let inner = DescriptorProto {
+        name: Some("Point".to_string()),
+        field: vec![
+            scalar_field("x", 1, Type::Int32),
+            scalar_field("y", 2, Type::Int32),
+        ],
+        ..Default::default()
+    };
+    let outer = DescriptorProto {
+        name: Some("Segment".to_string()),
+        field: vec![
+            message_field("start", 1, ".Point", Label::Optional),
+            message_field("end", 2, ".Point", Label::Optional),
+        ],
+        ..Default::default()
+    };
+    let fds = build_fds("siblings.proto", vec![inner, outer]);
+    let schema = derive_schema("Segment", &fds, PresencePolicy::PresenceAware).unwrap();
+
+    let expected_point = DataTypeDef::Struct(
+        vec![
+            FieldDef::new("x", DataTypeDef::I32, false),
+            FieldDef::new("y", DataTypeDef::I32, false),
+        ]
+        .into(),
+    );
+    assert_eq!(schema.len(), 2);
+    assert_eq!(schema[0].name, "start");
+    assert_eq!(schema[0].element.data_type, expected_point);
+    assert_eq!(schema[1].name, "end");
+    assert_eq!(schema[1].element.data_type, expected_point);
+}
